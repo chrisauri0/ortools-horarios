@@ -1,6 +1,6 @@
 """
-solver.py – Generador de horarios con Google OR-Tools CP-SAT (v2, sin estado global)
-=======================================================================================
+solver.py – Generador de horarios con Google OR-Tools CP-SAT (v3, blindado contra datos duplicados)
+======================================================================================================
 Uso como script:
     python solver.py subjects.json horario_config.json
 
@@ -10,6 +10,7 @@ Uso como módulo (recomendado para FastAPI, seguro para concurrencia):
 """
 
 import json
+import logging
 import pathlib
 import re
 import sys
@@ -25,6 +26,8 @@ MAX_HORAS_DIA = 2
 MAX_BLOQUE_CONSEC = 2
 KEYWORDS_HORA_FIJA = ["ingles", "english", "idioma"]
 SOLVER_TIME_LIMIT = 30.0
+
+logger = logging.getLogger("horarios")
 
 
 def norm(x: str) -> str:
@@ -79,8 +82,18 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
         for materia in materias:
             mid = materia["id"]
             H = materia.get("H", 0)
-            rooms = materia.get("rooms") or []
-            profs = materia.get("profs") or []
+            # Deduplicar salones y profesores por seguridad: si el payload
+            # trae la misma materia repetida o salones repetidos, esto
+            # evita romper las llaves del modelo (room_choice, x_room, etc.)
+            rooms = list(dict.fromkeys(materia.get("rooms") or []))
+            profs_raw = materia.get("profs") or []
+            profs_vistos: dict[str, dict] = {}
+            for p in profs_raw:
+                nombre = p.get("nombre")
+                if nombre and nombre not in profs_vistos:
+                    profs_vistos[nombre] = p
+            profs = list(profs_vistos.values())
+
             hora_fija = es_hora_fija(mid)
 
             if hora_fija:
@@ -90,6 +103,14 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
                     model.Add(sum(slot_choice[(g, mid, s)] for s in range(n_slots)) == 1)
                 else:
                     model.Add(sum(slot_choice[(g, mid, s)] for s in range(n_slots)) <= 1)
+
+            # ── room_choice (R8: mismo salón toda la semana) ──────────────
+            for r in rooms:
+                room_choice[(g, mid, r)] = model.NewBoolVar(f"roomc_{g}_{mid}_{r}")
+            if rooms and H > 0:
+                model.Add(sum(room_choice[(g, mid, r)] for r in rooms) == 1)
+            elif rooms:
+                model.Add(sum(room_choice[(g, mid, r)] for r in rooms) <= 1)
 
             # ── prof_choice (R11: mismo profesor toda la semana para esta materia+grupo) ──
             for prof in profs:
@@ -126,10 +147,17 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
                     else:
                         model.Add(a == 0)
 
+                    # ── x_room = assign AND room_choice (acceso defensivo) ──
                     for r in rooms:
+                        rc = room_choice.get((g, mid, r))
+                        if rc is None:
+                            logger.error(
+                                "room_choice faltante para (%s, %s, %s) — se omite esta combinación.",
+                                g, mid, r,
+                            )
+                            continue
                         xr = model.NewBoolVar(f"xroom_{g}_{mid}_{d}_{s}_{r}")
                         x_room[(g, mid, d, s, r)] = xr
-                        rc = room_choice[(g, mid, r)]
                         model.Add(xr <= a)
                         model.Add(xr <= rc)
                         model.Add(xr >= a + rc - 1)
@@ -172,14 +200,17 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
                     sum(assign[(g, m["id"], d, s)] for m in materias) <= 1
                 )
 
+    # ── R3: un salón no se usa 2 veces al mismo tiempo (acceso defensivo) ──
     ocupacion_salon: dict[tuple, list] = defaultdict(list)
     for g, materias in materias_grupo.items():
         for materia in materias:
             mid = materia["id"]
-            for r in materia.get("rooms") or []:
+            for r in dict.fromkeys(materia.get("rooms") or []):
                 for d in DIAS:
                     for s in range(n_slots):
-                        ocupacion_salon[(d, s, r)].append(x_room[(g, mid, d, s, r)])
+                        xr = x_room.get((g, mid, d, s, r))
+                        if xr is not None:
+                            ocupacion_salon[(d, s, r)].append(xr)
     for key, vars_lista in ocupacion_salon.items():
         model.Add(sum(vars_lista) <= 1)
 
@@ -352,6 +383,8 @@ def resolver_horario(subjects: dict, hora_inicio: int, hora_fin: int):
 # CLI (para pruebas sueltas por consola, como ya lo usabas)
 # ──────────────────────────────────────────────────────────────────────────
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
+
     if len(sys.argv) < 3:
         print("Uso: python solver.py <subjects.json> <horario_config.json>")
         sys.exit(1)
