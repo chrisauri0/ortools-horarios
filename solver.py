@@ -1,10 +1,20 @@
 """
-solver.py – Generador de horarios con Google OR-Tools CP-SAT (v3, blindado contra datos duplicados)
-======================================================================================================
+solver.py – Generador de horarios con Google OR-Tools CP-SAT (v4)
+=================================================================
+Cambios vs v3:
+  - Los placeholders ("Profesor por definir" / "Salon por definir") ahora son
+    ÚNICOS por (grupo, materia) dentro del modelo. Antes todos compartían el
+    mismo "profesor" y el mismo "salón", así que competían entre sí y dejaban
+    horas sin colocar aunque no hubiera ningún conflicto real.
+  - Cada materia no colocada trae un motivo concreto y un mensaje legible.
+  - meta incluye cobertura, horas requeridas/asignadas y si la solución es óptima.
+  - La disponibilidad del profesor tolera datos sucios (strings, días con
+    acento o en formato largo: "Lunes" == "Lun").
+
 Uso como script:
     python solver.py subjects.json horario_config.json
 
-Uso como módulo (recomendado para FastAPI, seguro para concurrencia):
+Uso como módulo (FastAPI):
     from solver import resolver_horario
     assignments, materias_fuera, meta = resolver_horario(subjects, hora_inicio, hora_fin)
 """
@@ -27,13 +37,24 @@ MAX_BLOQUE_CONSEC = 2
 KEYWORDS_HORA_FIJA = ["ingles", "english", "idioma"]
 SOLVER_TIME_LIMIT = 30.0
 
+PROF_PLACEHOLDER = "Profesor por definir"
+SALON_PLACEHOLDER = "Salon por definir"
+
 logger = logging.getLogger("horarios")
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Utilidades
+# ──────────────────────────────────────────────────────────────────────────
 def norm(x: str) -> str:
-    x = unicodedata.normalize("NFKD", x)
+    x = unicodedata.normalize("NFKD", str(x))
     x = "".join(c for c in x if not unicodedata.combining(c))
     return re.sub(r"\s+", " ", x).strip().lower()
+
+
+def visible(nombre: str) -> str:
+    """Quita el sufijo interno '#grupo#materia' de los placeholders."""
+    return nombre.split("#", 1)[0]
 
 
 def es_hora_fija(materia_id: str) -> bool:
@@ -42,18 +63,23 @@ def es_hora_fija(materia_id: str) -> bool:
 
 
 def parse_time(t: str) -> time:
-    h, m = map(int, t.strip().split(":"))
+    h, m = map(int, str(t).strip().split(":"))
     return time(h, m)
 
 
 def prof_disponible_en_slot(prof: dict, dia: str, slot_idx: int, slots_hora: list) -> bool:
-    disponibilidad: list[dict] = prof.get("disponibilidad") or []
-    if not disponibilidad:
+    disponibilidad = prof.get("disponibilidad") or []
+    # Solo cuentan los bloques bien formados (dict). Si no hay ninguno
+    # utilizable, se asume sin restricción en lugar de bloquear al profesor.
+    bloques = [b for b in disponibilidad if isinstance(b, dict)]
+    if not bloques:
         return True
+
     _, slot_ini, slot_fin = slots_hora[slot_idx]
-    for bloque in disponibilidad:
-        dias_disp = [d.strip() for d in (bloque.get("dias") or [])]
-        if dia not in dias_disp:
+    dia_n = norm(dia)[:3]
+    for bloque in bloques:
+        dias_disp = {norm(d)[:3] for d in (bloque.get("dias") or [])}
+        if dia_n not in dias_disp:
             continue
         try:
             h_ini = parse_time(bloque.get("hora_inicio", "00:00"))
@@ -65,6 +91,43 @@ def prof_disponible_en_slot(prof: dict, dia: str, slot_idx: int, slots_hora: lis
     return False
 
 
+def _slots_disponibles(prof: dict, slots_hora: list) -> int:
+    return sum(
+        1
+        for d in DIAS
+        for s in range(len(slots_hora))
+        if prof_disponible_en_slot(prof, d, s, slots_hora)
+    )
+
+
+def _preparar_subjects(subjects: dict) -> dict:
+    """
+    Copia los subjects y vuelve únicos los placeholders por (grupo, materia).
+    El nombre visible se recupera con visible().
+    """
+    prep: dict[str, list[dict]] = {}
+    for g, materias in subjects.items():
+        nuevas = []
+        for m in materias:
+            mid = m["id"]
+            rooms = [
+                f"{r}#{g}#{mid}" if r == SALON_PLACEHOLDER else r
+                for r in (m.get("rooms") or [])
+            ]
+            profs = []
+            for p in m.get("profs") or []:
+                p2 = dict(p)
+                if p2.get("nombre") == PROF_PLACEHOLDER:
+                    p2["nombre"] = f"{PROF_PLACEHOLDER}#{g}#{mid}"
+                profs.append(p2)
+            nuevas.append({**m, "rooms": rooms, "profs": profs})
+        prep[g] = nuevas
+    return prep
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Modelo
+# ──────────────────────────────────────────────────────────────────────────
 def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
     model = cp_model.CpModel()
     materias_grupo = subjects
@@ -82,9 +145,6 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
         for materia in materias:
             mid = materia["id"]
             H = materia.get("H", 0)
-            # Deduplicar salones y profesores por seguridad: si el payload
-            # trae la misma materia repetida o salones repetidos, esto
-            # evita romper las llaves del modelo (room_choice, x_room, etc.)
             rooms = list(dict.fromkeys(materia.get("rooms") or []))
             profs_raw = materia.get("profs") or []
             profs_vistos: dict[str, dict] = {}
@@ -104,7 +164,7 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
                 else:
                     model.Add(sum(slot_choice[(g, mid, s)] for s in range(n_slots)) <= 1)
 
-            # ── room_choice (R8: mismo salón toda la semana) ──────────────
+            # R8: mismo salón toda la semana
             for r in rooms:
                 room_choice[(g, mid, r)] = model.NewBoolVar(f"roomc_{g}_{mid}_{r}")
             if rooms and H > 0:
@@ -112,7 +172,7 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
             elif rooms:
                 model.Add(sum(room_choice[(g, mid, r)] for r in rooms) <= 1)
 
-            # ── prof_choice (R11: mismo profesor toda la semana para esta materia+grupo) ──
+            # R11: mismo profesor toda la semana para esta materia+grupo
             for prof in profs:
                 p_nombre = prof["nombre"]
                 prof_choice[(g, mid, p_nombre)] = model.NewBoolVar(f"profc_{g}_{mid}_{p_nombre}")
@@ -138,8 +198,6 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
                         ps = model.NewBoolVar(f"ps_{g}_{mid}_{d}_{s}_{p_nombre}")
                         prof_session[(g, mid, d, s, p_nombre)] = ps
                         sesiones_slot.append(ps)
-                        # R11: esta sesión solo puede existir si este profesor
-                        # es el elegido como titular de la materia en el grupo
                         model.Add(ps <= prof_choice[(g, mid, p_nombre)])
 
                     if sesiones_slot:
@@ -147,13 +205,12 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
                     else:
                         model.Add(a == 0)
 
-                    # ── x_room = assign AND room_choice (acceso defensivo) ──
+                    # x_room = assign AND room_choice
                     for r in rooms:
                         rc = room_choice.get((g, mid, r))
                         if rc is None:
                             logger.error(
-                                "room_choice faltante para (%s, %s, %s) — se omite esta combinación.",
-                                g, mid, r,
+                                "room_choice faltante para (%s, %s, %s) — se omite.", g, mid, r
                             )
                             continue
                         xr = model.NewBoolVar(f"xroom_{g}_{mid}_{d}_{s}_{r}")
@@ -193,14 +250,13 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
             unmet[(g, mid)] = u
             model.Add(total_asignado + u == H)
 
+    # Un grupo no puede tener 2 materias a la misma hora
     for g, materias in materias_grupo.items():
         for d in DIAS:
             for s in range(n_slots):
-                model.Add(
-                    sum(assign[(g, m["id"], d, s)] for m in materias) <= 1
-                )
+                model.Add(sum(assign[(g, m["id"], d, s)] for m in materias) <= 1)
 
-    # ── R3: un salón no se usa 2 veces al mismo tiempo (acceso defensivo) ──
+    # R3: un salón no se usa 2 veces al mismo tiempo
     ocupacion_salon: dict[tuple, list] = defaultdict(list)
     for g, materias in materias_grupo.items():
         for materia in materias:
@@ -211,15 +267,17 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
                         xr = x_room.get((g, mid, d, s, r))
                         if xr is not None:
                             ocupacion_salon[(d, s, r)].append(xr)
-    for key, vars_lista in ocupacion_salon.items():
+    for vars_lista in ocupacion_salon.values():
         model.Add(sum(vars_lista) <= 1)
 
+    # Un profesor no puede estar en 2 lugares a la vez
     ocupacion_prof: dict[tuple, list] = defaultdict(list)
     for (g, mid, d, s, p_nombre), var in prof_session.items():
         ocupacion_prof[(d, s, p_nombre)].append(var)
-    for key, vars_lista in ocupacion_prof.items():
+    for vars_lista in ocupacion_prof.values():
         model.Add(sum(vars_lista) <= 1)
 
+    # Un profesor imparte máximo 1 materia por grupo
     for g, materias in materias_grupo.items():
         profs_del_grupo = set()
         for materia in materias:
@@ -245,6 +303,7 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
             if materias_de_este_prof:
                 model.Add(sum(materias_de_este_prof) <= 1)
 
+    # Diversidad: evitar que materias de hora fija (inglés) coincidan entre grupos
     penalizaciones_diversidad = []
     materias_fijas_por_id: dict[str, list[str]] = defaultdict(list)
     for g, materias in materias_grupo.items():
@@ -282,19 +341,63 @@ def construir_y_resolver(subjects: dict, slots_hora: list, n_slots: int):
     return solver, status, assign, prof_session, x_room, unmet, materias_grupo
 
 
+# ──────────────────────────────────────────────────────────────────────────
+# Diagnóstico y extracción
+# ──────────────────────────────────────────────────────────────────────────
+def _motivo_no_cubierto(materia: dict, materias_del_grupo: list, slots_hora: list,
+                        n_slots: int) -> tuple[str, str]:
+    """Devuelve (codigo, mensaje legible) de por qué quedaron horas sin colocar."""
+    H = materia.get("H", 0)
+    tope = MAX_HORAS_DIA * len(DIAS)
+    if H > tope:
+        return (
+            "horas_excedidas",
+            f"Pide {H} h/semana y el máximo por materia es {tope} ({MAX_HORAS_DIA} por día).",
+        )
+
+    reales = [p for p in (materia.get("profs") or []) if visible(p["nombre"]) != PROF_PLACEHOLDER]
+    if reales and all(_slots_disponibles(p, slots_hora) == 0 for p in reales):
+        return (
+            "profesor_sin_disponibilidad",
+            "Ningún profesor asignado tiene disponibilidad dentro del horario.",
+        )
+
+    capacidad = len(DIAS) * n_slots
+    total = sum(m.get("H", 0) for m in materias_del_grupo)
+    if total > capacidad:
+        return (
+            "grupo_saturado",
+            f"El grupo necesita {total} h/semana y solo hay {capacidad} espacios.",
+        )
+
+    return (
+        "conflicto_de_recursos",
+        "No hubo espacio sin choques: profesor o salón ocupados en otros grupos, "
+        "o un mismo profesor asignado a varias materias del grupo.",
+    )
+
+
 def extraer_resultado(solver, status, assign, prof_session, x_room, unmet,
-                       materias_grupo, slots_hora: list, n_slots: int):
+                      materias_grupo, slots_hora: list, n_slots: int):
     assignments = []
     materias_fuera = []
 
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        if status == cp_model.INFEASIBLE:
+            motivo = "infactible"
+            mensaje = "Las restricciones son imposibles de cumplir con los datos seleccionados."
+        else:
+            motivo = "tiempo_agotado"
+            mensaje = (f"El generador no encontró solución en {int(SOLVER_TIME_LIMIT)} s. "
+                       "Prueba con menos grupos a la vez.")
         for g, materias in materias_grupo.items():
             for materia in materias:
                 materias_fuera.append({
                     "grupo": g,
                     "materia": materia["id"],
                     "horas_faltantes": materia.get("H", 0),
-                    "motivo": "sin_solucion_factible",
+                    "motivo": motivo,
+                    "mensaje": mensaje,
                 })
         return assignments, materias_fuera
 
@@ -304,23 +407,21 @@ def extraer_resultado(solver, status, assign, prof_session, x_room, unmet,
             for d in DIAS:
                 for s in range(n_slots):
                     key = (g, mid, d, s)
-                    if key not in assign:
-                        continue
-                    if solver.Value(assign[key]) != 1:
+                    if key not in assign or solver.Value(assign[key]) != 1:
                         continue
 
                     prof_asignado = None
                     for p in materia.get("profs") or []:
                         pk = (g, mid, d, s, p["nombre"])
                         if pk in prof_session and solver.Value(prof_session[pk]) == 1:
-                            prof_asignado = p["nombre"]
+                            prof_asignado = visible(p["nombre"])
                             break
 
                     salon_asignado = None
                     for r in materia.get("rooms") or []:
                         rk = (g, mid, d, s, r)
                         if rk in x_room and solver.Value(x_room[rk]) == 1:
-                            salon_asignado = r
+                            salon_asignado = visible(r)
                             break
 
                     assignments.append({
@@ -329,17 +430,19 @@ def extraer_resultado(solver, status, assign, prof_session, x_room, unmet,
                         "slot": s,
                         "hora": slots_hora[s][0],
                         "materia": mid,
-                        "salon": salon_asignado or "Salon por definir",
-                        "profesor": prof_asignado or "Profesor por definir",
+                        "salon": salon_asignado or SALON_PLACEHOLDER,
+                        "profesor": prof_asignado or PROF_PLACEHOLDER,
                     })
 
             faltan = solver.Value(unmet[(g, mid)])
             if faltan > 0:
+                codigo, mensaje = _motivo_no_cubierto(materia, materias, slots_hora, n_slots)
                 materias_fuera.append({
                     "grupo": g,
                     "materia": mid,
                     "horas_faltantes": faltan,
-                    "motivo": "no_cubierto_por_solver",
+                    "motivo": codigo,
+                    "mensaje": mensaje,
                 })
 
     return assignments, materias_fuera
@@ -347,16 +450,16 @@ def extraer_resultado(solver, status, assign, prof_session, x_room, unmet,
 
 def resolver_horario(subjects: dict, hora_inicio: int, hora_fin: int):
     """
-    Punto de entrada seguro para usar desde FastAPI (o cualquier otro
-    módulo). No usa estado global -> seguro para llamadas concurrentes.
-
+    Punto de entrada para FastAPI. Sin estado global -> seguro con concurrencia.
     Retorna: (assignments, materias_fuera, meta)
     """
     slots_hora = build_slots_hora(hora_inicio, hora_fin)
     n_slots = len(slots_hora)
 
+    prep = _preparar_subjects(subjects)
+
     solver, status, assign, prof_session, x_room, unmet, materias_grupo = construir_y_resolver(
-        subjects, slots_hora, n_slots
+        prep, slots_hora, n_slots
     )
 
     assignments, materias_fuera = extraer_resultado(
@@ -368,19 +471,29 @@ def resolver_horario(subjects: dict, hora_inicio: int, hora_fin: int):
         cp_model.FEASIBLE: "FACTIBLE",
         cp_model.INFEASIBLE: "INFACTIBLE",
         cp_model.UNKNOWN: "DESCONOCIDO",
+        cp_model.MODEL_INVALID: "MODELO_INVÁLIDO",
     }.get(status, str(status))
+
+    horas_requeridas = sum(m.get("H", 0) for ms in prep.values() for m in ms)
+    horas_asignadas = len(assignments)
 
     meta = {
         "estado": estado_txt,
+        "optimo": status == cp_model.OPTIMAL,
         "tiempo_segundos": round(solver.WallTime(), 2),
+        "limite_segundos": SOLVER_TIME_LIMIT,
         "perfecto": len(materias_fuera) == 0,
+        "grupos": len(prep),
+        "horas_requeridas": horas_requeridas,
+        "horas_asignadas": horas_asignadas,
+        "cobertura_pct": round(100 * horas_asignadas / horas_requeridas, 1) if horas_requeridas else 100.0,
     }
 
     return assignments, materias_fuera, meta
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# CLI (para pruebas sueltas por consola, como ya lo usabas)
+# CLI
 # ──────────────────────────────────────────────────────────────────────────
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
@@ -405,10 +518,11 @@ def main():
 
     print(f"📌 Estado del solver: {meta['estado']}")
     print(f"⏱️  Tiempo de resolución: {meta['tiempo_segundos']}s")
+    print(f"📊 Cobertura: {meta['cobertura_pct']}% ({meta['horas_asignadas']}/{meta['horas_requeridas']} h)")
 
     out_dir = pathlib.Path("/tmp/horarios_ortools")
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "horario_greedy.json").write_text(
+    (out_dir / "horario_resultado.json").write_text(
         json.dumps(assignments, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     (out_dir / "materias_fuera.json").write_text(
@@ -419,7 +533,8 @@ def main():
     if materias_fuera:
         print(f"⚠️  {len(materias_fuera)} materias con horas sin colocar:")
         for item in materias_fuera:
-            print(f"   · {item['grupo']} | {item['materia']} ({item['horas_faltantes']}h) [{item.get('motivo','')}]")
+            print(f"   · {item['grupo']} | {item['materia']} ({item['horas_faltantes']}h) "
+                  f"[{item['motivo']}] {item['mensaje']}")
     else:
         print("🎉 Horario perfecto.")
 
